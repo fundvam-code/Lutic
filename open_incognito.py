@@ -15,6 +15,9 @@ SELLER = "e4d94426f9bffa99b07bb3e5d67ae5d2"
 SELLER_URL = "https://www.avito.ru/brands/e4d94426f9bffa99b07bb3e5d67ae5d2/all?ysclid=my7ecvc8jc628243177&sellerId=144f8e2ed2cba82bb7df605187762d61"
 IP_URL = "https://ifconfig.me/ip"
 LIMIT = 10
+CHALLENGE_WAIT_SECONDS = 30
+MIN_VIEW_SECONDS = 10
+SCROLL_TIMEOUT_SECONDS = 60
 LOG_FILE = Path(__file__).with_name("avito_check.log")
 
 
@@ -57,8 +60,17 @@ def is_challenge(tab):
 
 
 def wait_for_user(tab):
+    if not is_challenge(tab):
+        return
+    print(f"Ожидаем автоматического прохождения проверки до {CHALLENGE_WAIT_SECONDS} секунд...", flush=True)
+    deadline = time.monotonic() + CHALLENGE_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+        if not is_challenge(tab):
+            print("Проверка пройдена автоматически.", flush=True)
+            return
     while is_challenge(tab):
-        input("Пройдите проверку в браузере и нажмите Enter: ")
+        input("Автоматическая проверка не завершилась. Пройдите её в браузере и нажмите Enter: ")
 
 
 def read_ip(tab):
@@ -74,6 +86,23 @@ def read_ip(tab):
 
 def listings(tab):
     return evaluate(tab, "Array.from(document.querySelectorAll('a[href]'), a => a.href).filter(x => /_[0-9]{6,}(?:[?#]|$)/.test(x))") or []
+
+
+def view_to_bottom(tab):
+    started = time.monotonic()
+    deadline = started + SCROLL_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        result = browse("scroll", tab=tab, deltaY=600)
+        time.sleep(1)
+        if result.get("atBottom"):
+            # Recheck after the page has had time to append lazy-loaded content.
+            result = browse("scroll", tab=tab, to="bottom")
+            if result.get("atBottom"):
+                time.sleep(max(0, MIN_VIEW_SECONDS - (time.monotonic() - started)))
+                result = browse("scroll", tab=tab, to="bottom")
+                if result.get("atBottom"):
+                    return
+    raise RuntimeError("не удалось подтвердить конец страницы")
 
 
 def total_listings(tab):
@@ -167,6 +196,7 @@ def main():
                 while opened:
                     tab, item_id, url = opened.pop(0)
                     ip = "не определён"
+                    reached_bottom = False
                     try:
                         ip = read_ip(tab)
                         result = browse("navigate", tab=tab, url=url, waitUntil="domcontentloaded", timeout=30000)
@@ -177,15 +207,19 @@ def main():
                             raise RuntimeError(f"HTTP {status}")
                         if result.get("warning") or result.get("pending"):
                             raise RuntimeError("загрузка не подтверждена")
-                        browse("scroll", tab=tab, to="bottom")
+                        view_to_bottom(tab)
+                        reached_bottom = True
                         outcome = "страница загружена"
                     except Exception as exc:
                         outcome = f"ошибка: {str(exc)[:120]}"
                     finally:
-                        try:
-                            browse("tabs", action="close", tab=tab)
-                        except Exception as exc:
-                            outcome += f"; вкладка не закрыта: {str(exc)[:80]}"
+                        if reached_bottom:
+                            try:
+                                browse("tabs", action="close", tab=tab)
+                            except Exception as exc:
+                                outcome += f"; вкладка не закрыта: {str(exc)[:80]}"
+                        else:
+                            outcome += "; вкладка оставлена открытой"
                     count += 1
                     if outcome == "страница загружена":
                         successes += 1
